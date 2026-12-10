@@ -2,8 +2,10 @@ package wal
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +50,11 @@ var (
 	// provided and log has been emptied due to the use of TruncateFront() or
 	// TruncateBack().
 	ErrEmptyLog = errors.New("empty log")
+
+	// ErrBatchConflict is returned from WriteBatchWithID() when the provided
+	// batch id was already committed with different contents. The log is
+	// left untouched and no entries are added.
+	ErrBatchConflict = errors.New("batch conflict")
 )
 
 // LogFormat is the format of the log files.
@@ -114,16 +121,18 @@ var DefaultOptions = &Options{
 // Log represents a write ahead log
 type Log struct {
 	mu         sync.RWMutex
-	path       string      // absolute path to log directory
-	opts       Options     // log options
-	closed     bool        // log is closed
-	corrupt    bool        // log may be corrupt
-	segments   []*segment  // all known log segments
-	firstIndex uint64      // index of the first entry in log
-	lastIndex  uint64      // index of the last entry in log
-	sfile      *os.File    // tail segment file handle
-	wbatch     Batch       // reusable write batch
-	scache     tinylru.LRU // segment entries cache
+	path       string                 // absolute path to log directory
+	opts       Options                // log options
+	closed     bool                   // log is closed
+	corrupt    bool                   // log may be corrupt
+	segments   []*segment             // all known log segments
+	firstIndex uint64                 // index of the first entry in log
+	lastIndex  uint64                 // index of the last entry in log
+	sfile      *os.File               // tail segment file handle
+	wbatch     Batch                  // reusable write batch
+	scache     tinylru.LRU            // segment entries cache
+	batches    map[string]batchRecord // committed idempotent batches
+	bfile      *os.File               // batch records file handle
 }
 
 // segment represents a single segment file.
@@ -168,6 +177,9 @@ func Open(path string, opts *Options) (*Log, error) {
 		return nil, err
 	}
 	if err := l.load(); err != nil {
+		return nil, err
+	}
+	if err := l.loadBatchRecords(); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -322,6 +334,11 @@ func (l *Log) Close() error {
 	if err := l.sfile.Close(); err != nil {
 		return err
 	}
+	if l.bfile != nil {
+		if err := l.bfile.Close(); err != nil {
+			return err
+		}
+	}
 	l.closed = true
 	if l.corrupt {
 		return ErrCorrupt
@@ -450,6 +467,162 @@ func (l *Log) WriteBatch(b *Batch) error {
 		return nil
 	}
 	return l.writeBatch(b)
+}
+
+// batchesFileName is the name of the file, inside the log directory, that
+// durably tracks the batches committed through WriteBatchWithID.
+const batchesFileName = "BATCHES"
+
+// batchRecord is a durable record of a batch that was committed through
+// WriteBatchWithID. It allows a retried submission of the same batch to be
+// recognized, even after the log has been closed and reopened.
+type batchRecord struct {
+	ID    string `json:"id"`    // caller-provided retry identifier
+	Sum   string `json:"sum"`   // hex sha256 of the batch indexes and data
+	First uint64 `json:"first"` // first entry index of the batch
+	Last  uint64 `json:"last"`  // last entry index of the batch
+}
+
+// hashBatch returns a hex encoded sha256 of the batch entry indexes and data.
+func hashBatch(b *Batch) string {
+	h := sha256.New()
+	var buf [8]byte
+	datas := b.datas
+	for i := 0; i < len(b.entries); i++ {
+		binary.LittleEndian.PutUint64(buf[:], b.entries[i].index)
+		h.Write(buf[:])
+		h.Write(datas[:b.entries[i].size])
+		datas = datas[b.entries[i].size:]
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// loadBatchRecords loads the durable batch records and opens the records
+// file for appending.
+func (l *Log) loadBatchRecords() error {
+	l.batches = make(map[string]batchRecord)
+	path := filepath.Join(l.path, batchesFileName)
+	data, err := ioutil.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var rec batchRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return ErrCorrupt
+		}
+		l.batches[rec.ID] = rec
+	}
+	l.bfile, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND,
+		l.opts.FilePerms)
+	return err
+}
+
+// appendBatchRecord durably appends a batch record to the records file.
+func (l *Log) appendBatchRecord(rec batchRecord) error {
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if _, err := l.bfile.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	if !l.opts.NoSync {
+		if err := l.bfile.Sync(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pruneBatchRecords drops the batch records whose entries no longer fully
+// exist in the log, and rewrites the records file when any were dropped.
+// Called after truncate operations.
+func (l *Log) pruneBatchRecords() error {
+	var kept []batchRecord
+	changed := false
+	for id, rec := range l.batches {
+		if rec.First >= l.firstIndex && rec.Last <= l.lastIndex {
+			kept = append(kept, rec)
+		} else {
+			delete(l.batches, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	var buf []byte
+	for _, rec := range kept {
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		buf = append(buf, line...)
+		buf = append(buf, '\n')
+	}
+	if err := l.bfile.Close(); err != nil {
+		return err
+	}
+	path := filepath.Join(l.path, batchesFileName)
+	if err := l.atomicWrite(path, buf); err != nil {
+		return err
+	}
+	var err error
+	l.bfile, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND,
+		l.opts.FilePerms)
+	return err
+}
+
+// WriteBatchWithID writes the entries in the batch to the log, like
+// WriteBatch, but associates the caller-provided retry identifier `id` with
+// the batch. The id and a fingerprint of the batch contents are durably
+// stored alongside the log.
+//
+// If a batch with the same id was already committed -- even in a previous
+// session, after the log was closed and reopened, and even when the batch
+// spanned multiple segments -- a resubmission of the identical batch returns
+// the original result (success) without adding new entries or advancing the
+// last index. A resubmission with the same id but different contents fails
+// with ErrBatchConflict and leaves the previously committed log untouched.
+//
+// Batch records are forgotten when the entries they refer to are removed by
+// TruncateFront() or TruncateBack().
+func (l *Log) WriteBatchWithID(id string, b *Batch) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.corrupt {
+		return ErrCorrupt
+	} else if l.closed {
+		return ErrClosed
+	}
+	if len(b.entries) == 0 {
+		return nil
+	}
+	sum := hashBatch(b)
+	if rec, ok := l.batches[id]; ok {
+		if rec.Sum == sum {
+			// This exact batch was already committed. Return the original
+			// result without adding entries or advancing the last index.
+			return nil
+		}
+		// Same id, different contents. Reject without touching the log.
+		return ErrBatchConflict
+	}
+	first := b.entries[0].index
+	last := b.entries[len(b.entries)-1].index
+	if err := l.writeBatch(b); err != nil {
+		return err
+	}
+	rec := batchRecord{ID: id, Sum: sum, First: first, Last: last}
+	if err := l.appendBatchRecord(rec); err != nil {
+		return err
+	}
+	l.batches[id] = rec
+	return nil
 }
 
 func (l *Log) writeBatch(b *Batch) error {
@@ -857,6 +1030,9 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	l.segments = append([]*segment{}, l.segments[segIdx:]...)
 	l.firstIndex = index
 	l.clearCache()
+	if err = l.pruneBatchRecords(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -959,6 +1135,9 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	l.lastIndex = index
 	l.clearCache()
 	if err = l.loadSegmentEntries(s); err != nil {
+		return err
+	}
+	if err = l.pruneBatchRecords(); err != nil {
 		return err
 	}
 	return nil

@@ -1342,3 +1342,229 @@ func TestIssue33(t *testing.T) {
 	}
 	l.Close()
 }
+
+func makeBatch(start, count uint64) *Batch {
+	var b Batch
+	for i := start; i < start+count; i++ {
+		b.Write(i, []byte(dataStr(i)))
+	}
+	return &b
+}
+
+func TestBatchRetry(t *testing.T) {
+	// A batch committed with a retry id must be idempotent across a
+	// close/reopen: resubmitting the identical batch returns the original
+	// result without adding entries or advancing the last index, while the
+	// same id with different contents must fail with ErrBatchConflict and
+	// leave the confirmed log untouched.
+	os.RemoveAll("testlog/batchretry")
+	defer os.RemoveAll("testlog/batchretry")
+
+	l, err := Open("testlog/batchretry", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 3)); err != nil {
+		t.Fatal(err)
+	}
+	last, err := l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 3 {
+		t.Fatalf("expected %d, got %d", 3, last)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen and resubmit the identical batch.
+	l, err = Open("testlog/batchretry", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 3)); err != nil {
+		t.Fatalf("expected original batch result, got %v", err)
+	}
+	last, err = l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 3 {
+		t.Fatalf("last index advanced: expected %d, got %d", 3, last)
+	}
+	for i := uint64(1); i <= 3; i++ {
+		data, err := l.Read(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != dataStr(i) {
+			t.Fatalf("expected %s, got %s", dataStr(i), data)
+		}
+	}
+
+	// Same id with different contents must conflict and must not rewrite
+	// the confirmed log.
+	var b Batch
+	b.Write(1, []byte("tampered"))
+	b.Write(2, []byte(dataStr(2)))
+	b.Write(3, []byte(dataStr(3)))
+	if err := l.WriteBatchWithID("batch-1", &b); err != ErrBatchConflict {
+		t.Fatalf("expected %v, got %v", ErrBatchConflict, err)
+	}
+	last, err = l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 3 {
+		t.Fatalf("conflict modified the log: expected %d, got %d", 3, last)
+	}
+	data, err := l.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != dataStr(1) {
+		t.Fatalf("conflict rewrote entry: expected %s, got %s", dataStr(1), data)
+	}
+
+	// A conflict must not leave anything behind that blocks normal appends.
+	if err := l.Write(4, []byte(dataStr(4))); err != nil {
+		t.Fatalf("expected %v, got %v", nil, err)
+	}
+
+	// A different id commits normally.
+	if err := l.WriteBatchWithID("batch-2", makeBatch(5, 2)); err != nil {
+		t.Fatal(err)
+	}
+	last, err = l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 6 {
+		t.Fatalf("expected %d, got %d", 6, last)
+	}
+}
+
+func TestBatchRetryAcrossSegments(t *testing.T) {
+	// Idempotency must hold for batches that span multiple segments.
+	os.RemoveAll("testlog/batchretryseg")
+	defer os.RemoveAll("testlog/batchretryseg")
+
+	opts := *DefaultOptions
+	opts.SegmentSize = 128
+	l, err := Open("testlog/batchretryseg", &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.WriteBatchWithID("big-batch", makeBatch(1, 20)); err != nil {
+		t.Fatal(err)
+	}
+	if len(l.segments) < 2 {
+		t.Fatalf("expected batch to span segments, got %d", len(l.segments))
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err = Open("testlog/batchretryseg", &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	segs := len(l.segments)
+	if err := l.WriteBatchWithID("big-batch", makeBatch(1, 20)); err != nil {
+		t.Fatalf("expected original batch result, got %v", err)
+	}
+	last, err := l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 20 {
+		t.Fatalf("last index advanced: expected %d, got %d", 20, last)
+	}
+	if len(l.segments) != segs {
+		t.Fatalf("segments changed: expected %d, got %d", segs, len(l.segments))
+	}
+	for i := uint64(1); i <= 20; i++ {
+		data, err := l.Read(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != dataStr(i) {
+			t.Fatalf("expected %s, got %s", dataStr(i), data)
+		}
+	}
+	// Conflicting content for the same id must be rejected.
+	if err := l.WriteBatchWithID("big-batch", makeBatch(1, 19)); err != ErrBatchConflict {
+		t.Fatalf("expected %v, got %v", ErrBatchConflict, err)
+	}
+}
+
+func TestBatchRetryTruncate(t *testing.T) {
+	// Batch records are forgotten once their entries are truncated away.
+	os.RemoveAll("testlog/batchretrytrunc")
+	defer os.RemoveAll("testlog/batchretrytrunc")
+
+	l, err := Open("testlog/batchretrytrunc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.TruncateBack(3); err != nil {
+		t.Fatal(err)
+	}
+	// The record for indexes 1..5 is gone; resubmitting the original batch
+	// is no longer treated as a retry and fails the normal ordering check.
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 5)); err != ErrOutOfOrder {
+		t.Fatalf("expected %v, got %v", ErrOutOfOrder, err)
+	}
+	// The id can be reused for a new batch at the current tail.
+	if err := l.WriteBatchWithID("batch-1", makeBatch(4, 2)); err != nil {
+		t.Fatal(err)
+	}
+	last, err := l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 5 {
+		t.Fatalf("expected %d, got %d", 5, last)
+	}
+}
+
+func TestBatchRetryJSON(t *testing.T) {
+	// Idempotent batches also work with the JSON log format.
+	os.RemoveAll("testlog/batchretryjson")
+	defer os.RemoveAll("testlog/batchretryjson")
+
+	opts := *DefaultOptions
+	opts.LogFormat = JSON
+	l, err := Open("testlog/batchretryjson", &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Open("testlog/batchretryjson", &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.WriteBatchWithID("batch-1", makeBatch(1, 3)); err != nil {
+		t.Fatalf("expected original batch result, got %v", err)
+	}
+	last, err := l.LastIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 3 {
+		t.Fatalf("last index advanced: expected %d, got %d", 3, last)
+	}
+}
