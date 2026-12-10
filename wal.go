@@ -113,25 +113,29 @@ var DefaultOptions = &Options{
 
 // Log represents a write ahead log
 type Log struct {
-	mu         sync.RWMutex
-	path       string      // absolute path to log directory
-	opts       Options     // log options
-	closed     bool        // log is closed
-	corrupt    bool        // log may be corrupt
-	segments   []*segment  // all known log segments
-	firstIndex uint64      // index of the first entry in log
-	lastIndex  uint64      // index of the last entry in log
-	sfile      *os.File    // tail segment file handle
-	wbatch     Batch       // reusable write batch
-	scache     tinylru.LRU // segment entries cache
+	mu          sync.RWMutex
+	path        string            // absolute path to log directory
+	opts        Options           // log options
+	closed      bool              // log is closed
+	corrupt     bool              // log may be corrupt
+	segments    []*segment        // all known log segments
+	firstIndex  uint64            // index of the first entry in log
+	lastIndex   uint64            // index of the last entry in log
+	sfile       *os.File          // tail segment file handle
+	wbatch      Batch             // reusable write batch
+	scache      tinylru.LRU       // segment entries cache
+	leases      map[uint64]*Lease // active replication read leases
+	nextLeaseID uint64            // monotonic lease identifier counter
 }
 
 // segment represents a single segment file.
 type segment struct {
-	path  string // path of segment file
-	index uint64 // first index of segment
-	ebuf  []byte // cached entries buffer
-	epos  []bpos // cached entries positions in buffer
+	path  string       // path of segment file
+	index uint64       // first index of segment
+	bufMu sync.RWMutex // guards ebuf/epos (which may be reloaded or evicted
+	// by concurrent readers through the segment LRU cache)
+	ebuf []byte // cached entries buffer
+	epos []bpos // cached entries positions in buffer
 }
 
 type bpos struct {
@@ -185,8 +189,12 @@ func (l *Log) pushCache(segIdx int) {
 		l.scache.SetEvicted(segIdx, l.segments[segIdx])
 	if evicted {
 		s := v.(*segment)
+		// Another concurrent Read may still be using this segment's
+		// buffers; synchronize the nil-out with the buffer capture in Read.
+		s.bufMu.Lock()
 		s.ebuf = nil
 		s.epos = nil
+		s.bufMu.Unlock()
 	}
 }
 
@@ -323,6 +331,12 @@ func (l *Log) Close() error {
 		return err
 	}
 	l.closed = true
+	// All in-memory replication leases end with the log. Their retention
+	// state is not persisted and must not outlive the log instance.
+	for _, le := range l.leases {
+		le.released = true
+	}
+	l.leases = nil
 	if l.corrupt {
 		return ErrCorrupt
 	}
@@ -577,8 +591,10 @@ func (l *Log) loadSegmentEntries(s *segment) error {
 		epos = append(epos, bpos{pos, pos + n})
 		pos += n
 	}
+	s.bufMu.Lock()
 	s.ebuf = ebuf
 	s.epos = epos
+	s.bufMu.Unlock()
 	return nil
 }
 
@@ -620,7 +636,10 @@ func (l *Log) loadSegment(index uint64) (*segment, error) {
 	var rseg *segment
 	l.scache.Range(func(_, v interface{}) bool {
 		s := v.(*segment)
-		if index >= s.index && index < s.index+uint64(len(s.epos)) {
+		s.bufMu.RLock()
+		n := uint64(len(s.epos))
+		s.bufMu.RUnlock()
+		if index >= s.index && index < s.index+n {
 			rseg = s
 		}
 		return false
@@ -631,8 +650,11 @@ func (l *Log) loadSegment(index uint64) (*segment, error) {
 	// find in the segment array
 	idx := l.findSegment(index)
 	s := l.segments[idx]
-	if len(s.epos) == 0 {
-		// load the entries from cache
+	s.bufMu.RLock()
+	loaded := len(s.epos) > 0
+	s.bufMu.RUnlock()
+	if !loaded {
+		// load the entries from disk
 		if err := l.loadSegmentEntries(s); err != nil {
 			return nil, err
 		}
@@ -654,12 +676,10 @@ func (l *Log) Read(index uint64) (data []byte, err error) {
 	if index < l.firstIndex || index > l.lastIndex {
 		return nil, ErrNotFound
 	}
-	s, err := l.loadSegment(index)
+	edata, err := l.readEntryFrame(index)
 	if err != nil {
 		return nil, err
 	}
-	epos := s.epos[index-s.index]
-	edata := s.ebuf[epos.pos:epos.end]
 	if l.opts.LogFormat == JSON {
 		return readJSON(edata)
 	}
@@ -678,6 +698,38 @@ func (l *Log) Read(index uint64) (data []byte, err error) {
 		copy(data, edata[n:])
 	}
 	return data, nil
+}
+
+// readEntryFrame returns the raw encoded entry bytes for index. The returned
+// slice references the loaded segment buffer's backing array, which is never
+// mutated in place after loading (reloads replace the buffer and LRU
+// eviction only clears the segment's slice headers), so it stays valid after
+// the segment lock is released.
+//
+// The capture is retried if a concurrent reader evicts and clears the
+// segment's buffers in the window between locating the segment and taking
+// its buffer lock.
+func (l *Log) readEntryFrame(index uint64) ([]byte, error) {
+	for {
+		s, err := l.loadSegment(index)
+		if err != nil {
+			return nil, err
+		}
+		s.bufMu.RLock()
+		n := uint64(len(s.epos))
+		if index >= s.index && index < s.index+n {
+			epos := s.epos[index-s.index]
+			frame := s.ebuf[epos.pos:epos.end]
+			s.bufMu.RUnlock()
+			return frame, nil
+		}
+		s.bufMu.RUnlock()
+		// Buffers were evicted/replaced after loadSegment located the
+		// segment; reload from disk and try the capture again.
+		if err := l.loadSegmentEntries(s); err != nil {
+			return nil, err
+		}
+	}
 }
 
 //go:noinline
@@ -717,8 +769,10 @@ func (l *Log) ClearCache() error {
 func (l *Log) clearCache() {
 	l.scache.Range(func(_, v interface{}) bool {
 		s := v.(*segment)
+		s.bufMu.Lock()
 		s.ebuf = nil
 		s.epos = nil
+		s.bufMu.Unlock()
 		return true
 	})
 	l.scache = tinylru.LRU{}
@@ -779,6 +833,16 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	}
 	if index == l.firstIndex {
 		// nothing to truncate
+		return nil
+	}
+	// Active replication read leases pin their requested ranges. Clamp the
+	// cut so that no leased entry is removed: the truncation reclaims as
+	// much of the prefix as the leases allow. Once the leases end the caller
+	// may repeat the truncate to reclaim the remaining history.
+	index = l.leaseFrontCut(index)
+	if index == l.firstIndex {
+		// An active lease retains the current first entry (and everything
+		// after it), so there is nothing safe to reclaim right now.
 		return nil
 	}
 	var segIdx int
@@ -887,6 +951,14 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	}
 	if index == l.lastIndex {
 		// nothing to truncate
+		return nil
+	}
+	// Active replication read leases also protect the tail of their ranges
+	// from back truncation. Clamp the cut upward to the largest leased end.
+	index = l.leaseBackCut(index)
+	if index >= l.lastIndex {
+		// An active lease retains the last entry, so nothing safe can be
+		// removed from the back right now.
 		return nil
 	}
 	var segIdx int
