@@ -48,7 +48,20 @@ var (
 	// provided and log has been emptied due to the use of TruncateFront() or
 	// TruncateBack().
 	ErrEmptyLog = errors.New("empty log")
+
+	// ErrBranchExpired is returned from Append() and AppendBatch() when the
+	// request is bound to a branch of the log that no longer exists. A branch
+	// expires whenever the log is truncated (TruncateFront or TruncateBack),
+	// including after the log has been closed and reopened. Requests that were
+	// in flight before the truncation fail with this error instead of being
+	// committed to the new branch, where their indexes could collide with
+	// entries rewritten after the rollback.
+	ErrBranchExpired = errors.New("branch expired")
 )
+
+// metaName is the name of the file that holds log metadata that must survive
+// a close and reopen, such as the current branch generation.
+const metaName = "META"
 
 // LogFormat is the format of the log files.
 type LogFormat byte
@@ -111,6 +124,16 @@ var DefaultOptions = &Options{
 	FilePerms:        0640,     // Permissions for the created data files
 }
 
+// Branch is an opaque token representing a branch (generation) of the log.
+// A token is obtained from Log.Branch() and binds an Append() or
+// AppendBatch() request to the branch that was current when the token was
+// issued. Any truncation starts a new branch and expires every previously
+// issued token, including tokens issued before a close and presented after a
+// reopen. A zero Branch is never valid.
+type Branch struct {
+	gen uint64
+}
+
 // Log represents a write ahead log
 type Log struct {
 	mu         sync.RWMutex
@@ -124,6 +147,21 @@ type Log struct {
 	sfile      *os.File    // tail segment file handle
 	wbatch     Batch       // reusable write batch
 	scache     tinylru.LRU // segment entries cache
+	branch     uint64      // current branch generation, starts at one
+	cond       *sync.Cond  // signals queued appends and truncation events
+	queue      []*WriteRequest
+}
+
+// WriteRequest is a single append request submitted through Append() or
+// AppendBatch(). The request remains pending until it is either committed to
+// the log or fails; use Wait() to block until one of those happens.
+type WriteRequest struct {
+	branch  Branch
+	entries []batchEntry
+	datas   []byte
+	err     error
+	done    bool
+	cond    *sync.Cond
 }
 
 // segment represents a single segment file.
@@ -162,12 +200,16 @@ func Open(path string, opts *Options) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Log{path: path, opts: *opts}
+	l := &Log{path: path, opts: *opts, branch: 1}
+	l.cond = sync.NewCond(&l.mu)
 	l.scache.Resize(l.opts.SegmentCacheSize)
 	if err := os.MkdirAll(path, l.opts.DirPerms); err != nil {
 		return nil, err
 	}
 	if err := l.load(); err != nil {
+		return nil, err
+	}
+	if err := l.loadMeta(); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -306,6 +348,50 @@ func segmentName(index uint64) string {
 	return fmt.Sprintf("%020d", index)
 }
 
+// metaPath returns the path of the metadata file.
+func (l *Log) metaPath() string {
+	return filepath.Join(l.path, metaName)
+}
+
+// loadMeta reads the persisted branch generation. A missing metadata file
+// means the log predates branch tracking, so the generation stays at one.
+// Any other failure to read or parse the file is treated as corruption.
+func (l *Log) loadMeta() error {
+	data, err := ioutil.ReadFile(l.metaPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	gen, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || gen == 0 {
+		return ErrCorrupt
+	}
+	l.branch = gen
+	return nil
+}
+
+// saveMeta persists the current branch generation. The caller must hold the
+// log lock. The write is atomic so that a crash can never leave behind a
+// half-written generation file.
+func (l *Log) saveMeta() error {
+	return l.atomicWrite(l.metaPath(),
+		[]byte(strconv.FormatUint(l.branch, 10)))
+}
+
+// bumpBranch starts a new branch generation, expires every outstanding append
+// request, and persists the new generation. The caller must hold the log
+// lock.
+func (l *Log) bumpBranch() error {
+	l.branch++
+	if err := l.saveMeta(); err != nil {
+		l.branch--
+		return err
+	}
+	return nil
+}
+
 // Close the log.
 func (l *Log) Close() error {
 	l.mu.Lock()
@@ -316,6 +402,9 @@ func (l *Log) Close() error {
 		}
 		return ErrClosed
 	}
+	// Fail every pending append so that no waiter is left blocked on a log
+	// that is going away.
+	l.failQueue(nil, ErrClosed)
 	if err := l.sfile.Sync(); err != nil {
 		return err
 	}
@@ -340,7 +429,203 @@ func (l *Log) Write(index uint64, data []byte) error {
 	}
 	l.wbatch.Clear()
 	l.wbatch.Write(index, data)
-	return l.writeBatch(&l.wbatch)
+	if err := l.writeBatch(&l.wbatch); err != nil {
+		return err
+	}
+	// The write may have filled a gap that queued appends were waiting for.
+	l.processQueue()
+	return nil
+}
+
+// Branch returns a token bound to the log's current branch. The token can be
+// used with Append() and AppendBatch() until the branch expires, which
+// happens on any truncation, including across a close and reopen. Obtain a
+// new token from Branch() after a truncation to keep writing.
+func (l *Log) Branch() (Branch, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.corrupt {
+		return Branch{}, ErrCorrupt
+	} else if l.closed {
+		return Branch{}, ErrClosed
+	}
+	return Branch{gen: l.branch}, nil
+}
+
+// Append writes an entry to the log while binding the request to the branch
+// represented by token. Unlike Write, the request is fenced: if the branch
+// has expired because of a truncation (in this process or before a reopen),
+// the request fails with ErrBranchExpired and nothing is written.
+//
+// Concurrent appends are serialized in the order of their expected indexes.
+// A request blocks while earlier requests submitted through Append() or
+// AppendBatch() are still pending; when its turn comes it either commits or
+// returns an error. Expired requests never block later, valid requests.
+func (l *Log) Append(token Branch, index uint64, data []byte) (*WriteRequest, error) {
+	b := new(Batch)
+	b.Write(index, data)
+	return l.AppendBatch(token, b)
+}
+
+// AppendBatch writes the entries in a batch while binding the request to the
+// branch represented by token. The batch is not cleared when the request is
+// rejected because of an expired branch; it is cleared once the entries are
+// committed, matching WriteBatch.
+func (l *Log) AppendBatch(token Branch, b *Batch) (*WriteRequest, error) {
+	if b == nil || len(b.entries) == 0 {
+		return nil, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.corrupt {
+		return nil, ErrCorrupt
+	} else if l.closed {
+		return nil, ErrClosed
+	}
+	req := &WriteRequest{
+		branch:  token,
+		entries: append([]batchEntry(nil), b.entries...),
+		datas:   append([]byte(nil), b.datas...),
+		cond:    l.cond,
+	}
+	l.queue = append(l.queue, req)
+	l.processQueue()
+	if !req.done {
+		// Wait until an earlier request finishes, a truncation drains the
+		// queue, or the log is closed or marked corrupt.
+		for !req.done && !l.closed && !l.corrupt {
+			req.cond.Wait()
+		}
+		if !req.done {
+			if l.corrupt {
+				req.err = ErrCorrupt
+			} else {
+				req.err = ErrClosed
+			}
+			l.removeRequest(req)
+			req.done = true
+			l.cond.Broadcast()
+		}
+	}
+	if req.err == nil {
+		b.Clear()
+	}
+	return req, req.err
+}
+
+// processQueue commits every request in the append queue whose turn has
+// come. The whole queue is scanned on each pass rather than just the head so
+// that a request waiting for a gap never blocks a later request whose index
+// fills that gap. Expired or superseded requests are removed and signaled
+// immediately and can never hold up other requests. It returns once a full
+// scan makes no more progress. The caller must hold the log lock.
+func (l *Log) processQueue() {
+	for len(l.queue) > 0 {
+		if l.corrupt || l.closed {
+			return
+		}
+		progressed := false
+		for i := 0; i < len(l.queue); i++ {
+			req := l.queue[i]
+			if req.branch.gen != l.branch {
+				req.err = ErrBranchExpired
+				l.queue = append(l.queue[:i], l.queue[i+1:]...)
+				i--
+				req.done = true
+				l.cond.Broadcast()
+				progressed = true
+				continue
+			}
+			first := req.entries[0].index
+			if first <= l.lastIndex {
+				// The requested indexes have already been superseded by
+				// entries committed ahead of this request.
+				req.err = ErrOutOfOrder
+				l.queue = append(l.queue[:i], l.queue[i+1:]...)
+				i--
+				req.done = true
+				l.cond.Broadcast()
+				progressed = true
+				continue
+			}
+			if first > l.lastIndex+1 {
+				// Waiting for earlier indexes to be appended by another
+				// request; leave this request queued and keep scanning.
+				continue
+			}
+			b := &Batch{entries: req.entries, datas: req.datas}
+			err := l.writeBatch(b)
+			if err != nil {
+				if l.corrupt {
+					// A write failure marked the log corrupt; wake every
+					// waiter so they observe the failure instead of blocking.
+					l.failQueue(nil, ErrCorrupt)
+					return
+				}
+				req.err = err
+				l.queue = append(l.queue[:i], l.queue[i+1:]...)
+				i--
+				req.done = true
+				l.cond.Broadcast()
+				progressed = true
+				continue
+			}
+			req.entries = b.entries
+			req.datas = b.datas
+			l.queue = append(l.queue[:i], l.queue[i+1:]...)
+			i--
+			req.done = true
+			l.cond.Broadcast()
+			progressed = true
+		}
+		if !progressed {
+			return
+		}
+	}
+}
+
+// removeRequest drops req from the append queue. The caller must hold the log
+// lock.
+func (l *Log) removeRequest(req *WriteRequest) {
+	for i, q := range l.queue {
+		if q == req {
+			l.queue = append(l.queue[:i], l.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+// failQueue fails every queued request with err, or with ErrBranchExpired
+// when err is nil. The caller must hold the log lock.
+func (l *Log) failQueue(reqs []*WriteRequest, err error) {
+	if err == nil {
+		err = ErrBranchExpired
+	}
+	if reqs == nil {
+		reqs = l.queue
+	}
+	for _, req := range reqs {
+		if !req.done {
+			req.err = err
+			req.done = true
+		}
+	}
+	l.queue = nil
+	l.cond.Broadcast()
+}
+
+// Wait blocks until the request has been committed or failed and returns the
+// result of the append.
+func (req *WriteRequest) Wait() error {
+	if req == nil {
+		return nil
+	}
+	req.cond.L.Lock()
+	defer req.cond.L.Unlock()
+	for !req.done {
+		req.cond.Wait()
+	}
+	return req.err
 }
 
 func (l *Log) appendEntry(dst []byte, index uint64, data []byte) (out []byte,
@@ -449,7 +734,12 @@ func (l *Log) WriteBatch(b *Batch) error {
 	if len(b.entries) == 0 {
 		return nil
 	}
-	return l.writeBatch(b)
+	if err := l.writeBatch(b); err != nil {
+		return err
+	}
+	// The batch may have filled a gap that queued appends were waiting for.
+	l.processQueue()
+	return nil
 }
 
 func (l *Log) writeBatch(b *Batch) error {
@@ -803,6 +1093,12 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	if err = l.atomicWrite(startName, ebuf); err != nil {
 		return fmt.Errorf("failed to create start segment: %w", err)
 	}
+	// Persist the new branch generation before old segments are removed. On
+	// crash this can only over-fence (reject a token that would still match)
+	// and never under-fence (admit a stale token onto the rolled-back log).
+	if err = l.bumpBranch(); err != nil {
+		return err
+	}
 	// The log was truncated but still needs some file cleanup. Any errors
 	// following this message will not cause an on-disk data ocorruption, but
 	// may cause an inconsistency with the current program, so we'll return
@@ -814,6 +1110,9 @@ func (l *Log) truncateFront(index uint64) (err error) {
 		}
 		if err != nil {
 			l.corrupt = true
+			// Wake any append waiters so they observe the corrupt log
+			// instead of blocking forever.
+			l.failQueue(nil, ErrCorrupt)
 		}
 	}()
 	if segIdx == len(l.segments)-1 {
@@ -857,6 +1156,9 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	l.segments = append([]*segment{}, l.segments[segIdx:]...)
 	l.firstIndex = index
 	l.clearCache()
+	// Every pending append was issued against the pre-truncation branch and
+	// must fail rather than commit onto the new branch.
+	l.failQueue(nil, ErrBranchExpired)
 	return nil
 }
 
@@ -911,6 +1213,12 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	if err = l.atomicWrite(endName, ebuf); err != nil {
 		return fmt.Errorf("failed to create end segment: %w", err)
 	}
+	// Persist the new branch generation before old segments are removed. On
+	// crash this can only over-fence (reject a token that would still match)
+	// and never under-fence (admit a stale token onto the rolled-back log).
+	if err = l.bumpBranch(); err != nil {
+		return err
+	}
 	// The log was truncated but still needs some file cleanup. Any errors
 	// following this message will not cause an on-disk data ocorruption, but
 	// may cause an inconsistency with the current program, so we'll return
@@ -922,6 +1230,9 @@ func (l *Log) truncateBack(index uint64) (err error) {
 		}
 		if err != nil {
 			l.corrupt = true
+			// Wake any append waiters so they observe the corrupt log
+			// instead of blocking forever.
+			l.failQueue(nil, ErrCorrupt)
 		}
 	}()
 
@@ -961,6 +1272,9 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	if err = l.loadSegmentEntries(s); err != nil {
 		return err
 	}
+	// Every pending append was issued against the pre-truncation branch and
+	// must fail rather than commit onto the new branch.
+	l.failQueue(nil, ErrBranchExpired)
 	return nil
 }
 

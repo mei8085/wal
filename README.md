@@ -68,6 +68,34 @@ err = log.TruncateFront(350)
 err = log.TruncateBack(950)
 ```
 
+### Branch isolation for delayed writes
+
+A truncation rolls the log back, so a write request that was prepared from
+the pre-truncation state may target indexes that have been rewritten on the
+new branch. To keep such stale requests from being committed onto the new
+log, obtain a branch token with `Branch()` and submit writes through
+`Append` / `AppendBatch`:
+
+```go
+token, err := log.Branch()
+
+// Commit while the token is still current.
+req, err := log.Append(token, index, data)
+if errors.Is(err, wal.ErrBranchExpired) {
+    // The branch was truncated before this request could commit. Nothing was
+    // written; obtain a new token and retry against the current log state.
+    token, err = log.Branch()
+}
+```
+
+Any `TruncateFront` or `TruncateBack` starts a new branch and expires every
+previously issued token; requests still waiting to commit are woken and
+failed with `ErrBranchExpired` without changing the log. The current branch
+keeps accepting commits, and rejected requests never block later writes. The
+branch generation is persisted, so the isolation also holds after the log is
+closed and reopened. `Write` and `WriteBatch` keep their original behavior
+and remain the simpler choice when fencing is not needed.
+
 
 
 ## Contact
