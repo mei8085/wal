@@ -72,3 +72,45 @@ func main() {
 }
 
 ```
+
+## Independent batch writes
+
+`WAL.PendingWrites` / `WAL.WriteAll` buffer their records in a single shared
+buffer on the `WAL`. When several producers use the same WAL concurrently, one
+producer committing or clearing its batch can therefore commit, delete, or
+otherwise disturb the records another producer has buffered but not committed
+yet.
+
+Use a **pending writes group** (a pending commit group) to give each producer
+its own, completely independent batch:
+
+```go
+// each producer owns its own group; groups share only the WAL itself.
+group := wal.NewPendingWritesGroup()
+defer group.Rollback() // discards only this group's records
+
+group.PendingWrites([]byte("record a"))
+group.PendingWrites([]byte("record b"))
+
+// commit this group only; other groups are unaffected.
+positions, err := group.WriteAll()
+// positions has exactly one entry per record, in the order they were added;
+// each position can be passed to wal.Read.
+
+// Rolling back / clearing one group never deletes or commits the records
+// buffered by another group.
+```
+
+Key guarantees:
+
+- Buffers are per-group, so cancelling (`ClearPendingWrites`/`Rollback`/
+`Cancel`) or committing one group never touches another group's content.
+- `WriteAll`/`Commit` returns one persistent `ChunkPosition` per input record,
+  in input order, even when a record spans multiple 32KB blocks or the batch
+  forces a segment rotation. Records replay in the same order after reopening
+  the WAL.
+- A group is one-shot: after it is committed or discarded, repeated
+  `WriteAll`/`Rollback` calls are no-ops and append no new persistent records.
+- The buffer held by a finished group is released immediately.
+- A single group is still bounded by one segment (`ErrPendingSizeTooLarge`),
+  matching the original batch semantics.

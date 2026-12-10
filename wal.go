@@ -32,12 +32,16 @@ var (
 // The mu sync.RWMutex is used for concurrent access to the WAL data structure,
 // ensuring safe access and modification.
 type WAL struct {
-	activeSegment     *segment               // active segment file, used for new incoming writes.
-	olderSegments     map[SegmentID]*segment // older segment files, only used for read.
-	options           Options
-	mu                sync.RWMutex
-	bytesWrite        uint32
-	renameIds         []SegmentID
+	activeSegment *segment               // active segment file, used for new incoming writes.
+	olderSegments map[SegmentID]*segment // older segment files, only used for read.
+	options       Options
+	mu            sync.RWMutex
+	bytesWrite    uint32
+	renameIds     []SegmentID
+	// pendingWrites/pendingSize/pendingWritesLock back the WAL-level (legacy)
+	// batch API (PendingWrites/WriteAll/ClearPendingWrites). This buffer is
+	// shared by all callers, so independent producers should use a
+	// PendingWritesGroup instead.
 	pendingWrites     [][]byte
 	pendingSize       int64
 	pendingWritesLock sync.Mutex
@@ -311,18 +315,27 @@ func (r *Reader) CurrentChunkPosition() *ChunkPosition {
 	}
 }
 
-// ClearPendingWrites clear pendingWrite and reset pendingSize
+// ClearPendingWrites clear the pending writes buffered through the WAL-level
+// (legacy) API and reset pendingSize. Pending writes that belong to an
+// independent PendingWritesGroup are never touched.
 func (wal *WAL) ClearPendingWrites() {
 	wal.pendingWritesLock.Lock()
 	defer wal.pendingWritesLock.Unlock()
 
 	wal.pendingSize = 0
-	wal.pendingWrites = wal.pendingWrites[:0]
+	// release the backing buffer instead of keeping it around.
+	wal.pendingWrites = nil
 }
 
-// PendingWrites add data to wal.pendingWrites and wait for batch write.
+// PendingWrites add data to the WAL-level (legacy) pending buffer and wait for
+// a batch write.
 // If the data in pendingWrites exceeds the size of one segment,
-// it will return a 'ErrPendingSizeTooLarge' error and clear the pendingWrites.
+// WriteAll will return a 'ErrPendingSizeTooLarge' error and clear it.
+//
+// The WAL-level pending buffer is shared by every caller of this method, so a
+// producer that cancels its batch may drop writes buffered by another producer.
+// Concurrent independent producers should use a PendingWritesGroup obtained
+// from NewPendingWritesGroup instead.
 func (wal *WAL) PendingWrites(data []byte) {
 	wal.pendingWritesLock.Lock()
 	defer wal.pendingWritesLock.Unlock()
@@ -330,6 +343,237 @@ func (wal *WAL) PendingWrites(data []byte) {
 	size := wal.maxDataWriteSize(int64(len(data)))
 	wal.pendingSize += size
 	wal.pendingWrites = append(wal.pendingWrites, data)
+}
+
+// PendingWritesGroup is an isolated, producer-owned batch of pending writes.
+//
+// Each group buffers its records independently, so several producers can
+// accumulate writes on the same WAL concurrently without interfering with each
+// other: committing or cancelling one group never commits, deletes, or otherwise
+// affects the content buffered by another group.
+//
+// A group is one-shot. Calling WriteAll appends exactly the records added to
+// that group, in the same order they were added, and returns one ChunkPosition
+// per record ("persistent record positions"). Calling ClearPendingWrites
+// (Rollback/Cancel) discards only that group's records. Once a group has been
+// finished by either operation, further operations on it are no-ops: they
+// never append new records. The memory held by a finished group is released
+// immediately.
+//
+// All methods are safe for concurrent use, and different groups never share
+// any state other than the WAL itself (commit serialization is handled by the
+// WAL).
+type PendingWritesGroup struct {
+	wal *WAL
+
+	mu            sync.Mutex
+	pendingWrites [][]byte
+	pendingSize   int64
+	finished      bool
+}
+
+// PendingGroup is an alias for PendingWritesGroup.
+type PendingGroup = PendingWritesGroup
+
+// PendingCommitGroup is an alias for PendingWritesGroup. A "pending commit
+// group" is an independent batch of records that is committed together.
+type PendingCommitGroup = PendingWritesGroup
+
+// NewPendingWritesGroup creates a new, empty pending writes group owned by
+// this WAL. Records added to the group stay buffered until WriteAll commits
+// them or ClearPendingWrites discards them.
+func (wal *WAL) NewPendingWritesGroup() *PendingWritesGroup {
+	return &PendingWritesGroup{wal: wal}
+}
+
+// NewPendingGroup is an alias for NewPendingWritesGroup.
+func (wal *WAL) NewPendingGroup() *PendingWritesGroup {
+	return wal.NewPendingWritesGroup()
+}
+
+// NewPendingCommitGroup is an alias for NewPendingWritesGroup.
+func (wal *WAL) NewPendingCommitGroup() *PendingWritesGroup {
+	return wal.NewPendingWritesGroup()
+}
+
+// NewPendingGroup is a package-level alias for NewPendingWritesGroup, so it
+// reads naturally as wal.NewPendingGroup(wal).
+func NewPendingGroup(wal *WAL) *PendingWritesGroup {
+	return wal.NewPendingWritesGroup()
+}
+
+// WriteBatch appends data to the WAL as one independent batch and returns one
+// persistent position per record, in input order. It is a convenience wrapper
+// around a fresh PendingWritesGroup: it never touches the WAL-level pending
+// buffer, and it is safe to call from several producers concurrently because
+// each call owns its own buffer. If the total size exceeds one segment,
+// ErrPendingSizeTooLarge is returned and nothing is written.
+func (wal *WAL) WriteBatch(data [][]byte) ([]*ChunkPosition, error) {
+	g := wal.NewPendingWritesGroup()
+	for _, d := range data {
+		g.PendingWrites(d)
+	}
+	return g.WriteAll()
+}
+
+// PendingWrites adds data to this group's buffer. The data is neither
+// persisted nor visible to readers until WriteAll is called. Writing into a
+// group that has already finished is ignored.
+func (g *PendingWritesGroup) PendingWrites(data []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.finished {
+		return
+	}
+	g.pendingSize += g.wal.maxDataWriteSize(int64(len(data)))
+	g.pendingWrites = append(g.pendingWrites, data)
+}
+
+// Add is an alias for PendingWrites.
+func (g *PendingWritesGroup) Add(data []byte) {
+	g.PendingWrites(data)
+}
+
+// Append is an alias for PendingWrites.
+func (g *PendingWritesGroup) Append(data []byte) {
+	g.PendingWrites(data)
+}
+
+// WriteAll appends all records buffered in this group to the WAL and returns
+// their persistent positions, one per record, in the same order the records
+// were added to the group. The group is finished afterwards, and its buffer is
+// released.
+//
+// Records from different groups are appended in separate, serialized WAL
+// writes, but records of one group are always written contiguously and in
+// order. Calling WriteAll on an already finished group is a no-op and returns
+// an empty position slice without appending anything.
+//
+// An empty group produces no records and no positions.
+// If the total size of the buffered records is larger than one segment,
+// ErrPendingSizeTooLarge is returned (the group is still finished).
+func (g *PendingWritesGroup) WriteAll() ([]*ChunkPosition, error) {
+	return g.commit()
+}
+
+// Commit is an alias for WriteAll.
+func (g *PendingWritesGroup) Commit() ([]*ChunkPosition, error) {
+	return g.commit()
+}
+
+func (g *PendingWritesGroup) commit() ([]*ChunkPosition, error) {
+	g.mu.Lock()
+	if g.finished {
+		g.mu.Unlock()
+		return make([]*ChunkPosition, 0), nil
+	}
+	// finish the group and detach its buffer: the group is one-shot, and the
+	// buffered data must not be writable through this group anymore.
+	data := g.pendingWrites
+	size := g.pendingSize
+	g.pendingWrites = nil
+	g.pendingSize = 0
+	g.finished = true
+	g.mu.Unlock()
+
+	if len(data) == 0 {
+		return make([]*ChunkPosition, 0), nil
+	}
+	return g.wal.writeAllPending(data, size)
+}
+
+// ClearPendingWrites discards every record buffered in this group without
+// writing anything to the WAL. Only this group's buffer is cleared; pending
+// writes owned by other groups (or by the WAL-level API) are left untouched.
+//
+// The group is finished afterwards and its buffer is released. Calling it on
+// an already finished group is a no-op.
+func (g *PendingWritesGroup) ClearPendingWrites() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.finished {
+		return
+	}
+	g.pendingWrites = nil
+	g.pendingSize = 0
+	g.finished = true
+}
+
+// Rollback is an alias for ClearPendingWrites.
+func (g *PendingWritesGroup) Rollback() {
+	g.ClearPendingWrites()
+}
+
+// Cancel is an alias for ClearPendingWrites.
+func (g *PendingWritesGroup) Cancel() {
+	g.ClearPendingWrites()
+}
+
+// Finished reports whether the group has been committed or discarded.
+func (g *PendingWritesGroup) Finished() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.finished
+}
+
+// Len returns the number of records currently buffered in the group. After a
+// group is finished, Len returns 0 because its buffer has been released.
+func (g *PendingWritesGroup) Len() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.pendingWrites)
+}
+
+// PendingSize returns the estimated on-disk size of the records currently
+// buffered in the group.
+func (g *PendingWritesGroup) PendingSize() int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.pendingSize
+}
+
+// writeAllPending appends a batch of records to the active segment file,
+// rotating the active segment first if the batch does not fit. The returned
+// positions correspond one-to-one with the input records, in input order.
+//
+// The batch is written while holding wal.mu, so batches from different
+// PendingWritesGroups are fully serialized and never interleave inside a
+// segment write.
+func (wal *WAL) writeAllPending(data [][]byte, size int64) ([]*ChunkPosition, error) {
+	wal.mu.Lock()
+	defer wal.mu.Unlock()
+
+	return wal.writeAllLocked(data, size)
+}
+
+// writeAllLocked appends a detached batch to the active segment file.
+// The caller must hold wal.mu.
+func (wal *WAL) writeAllLocked(data [][]byte, size int64) ([]*ChunkPosition, error) {
+	if len(data) == 0 {
+		return make([]*ChunkPosition, 0), nil
+	}
+
+	// the segment may have been closed by Close/Delete.
+	if wal.activeSegment == nil || wal.activeSegment.closed {
+		return nil, ErrClosed
+	}
+
+	// if the pending size is still larger than segment size, return error
+	if size > wal.options.SegmentSize {
+		return nil, ErrPendingSizeTooLarge
+	}
+
+	// if the active segment file is full, sync it and create a new one.
+	if wal.activeSegment.Size()+size > wal.options.SegmentSize {
+		if err := wal.rotateActiveSegment(); err != nil {
+			return nil, err
+		}
+	}
+
+	// write all data to the active segment file.
+	return wal.activeSegment.writeAll(data)
 }
 
 // rotateActiveSegment create a new segment file and replace the activeSegment.
@@ -350,36 +594,28 @@ func (wal *WAL) rotateActiveSegment() error {
 
 // WriteAll write wal.pendingWrites to WAL and then clear pendingWrites,
 // it will not sync the segment file based on wal.options, you should call Sync() manually.
+//
+// The WAL-level pending buffer is shared, so concurrent producers that need
+// independent batches should use PendingWritesGroup instead.
 func (wal *WAL) WriteAll() ([]*ChunkPosition, error) {
+	wal.pendingWritesLock.Lock()
 	if len(wal.pendingWrites) == 0 {
+		wal.pendingWritesLock.Unlock()
 		return make([]*ChunkPosition, 0), nil
 	}
+	// detach the shared buffer so that writes appended by other producers
+	// while this batch is being written are not silently discarded.
+	data := wal.pendingWrites
+	size := wal.pendingSize
+	wal.pendingWrites = nil
+	wal.pendingSize = 0
+	wal.pendingWritesLock.Unlock()
 
 	wal.mu.Lock()
-	defer func() {
-		wal.ClearPendingWrites()
-		wal.mu.Unlock()
-	}()
-
-	// if the pending size is still larger than segment size, return error
-	if wal.pendingSize > wal.options.SegmentSize {
-		return nil, ErrPendingSizeTooLarge
-	}
-
-	// if the active segment file is full, sync it and create a new one.
-	if wal.activeSegment.Size()+wal.pendingSize > wal.options.SegmentSize {
-		if err := wal.rotateActiveSegment(); err != nil {
-			return nil, err
-		}
-	}
+	defer wal.mu.Unlock()
 
 	// write all data to the active segment file.
-	positions, err := wal.activeSegment.writeAll(wal.pendingWrites)
-	if err != nil {
-		return nil, err
-	}
-
-	return positions, nil
+	return wal.writeAllLocked(data, size)
 }
 
 // Write writes the data to the WAL.
