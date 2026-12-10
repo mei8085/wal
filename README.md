@@ -72,3 +72,39 @@ func main() {
 }
 
 ```
+
+## Point-in-time replay view
+
+`NewReader` iterates the WAL's *live* segment files, so while data keeps being
+appended (and segments rotated) the records it returns depend on when iteration
+happens. When you need a stable snapshot, use `NewReplayView`:
+
+```go
+// The view contains exactly the records fully present at this instant.
+view, _ := wal.NewReplayView()
+defer view.Close()
+
+// appends and segment rotation that happen afterwards are invisible
+wal.Write([]byte("later record"))
+
+for {
+	val, pos, err := view.Next()
+	if err == io.EOF {
+		break
+	}
+	fmt.Println(string(val))
+	// pos stays addressable: wal.Read(pos) returns the same record content
+}
+```
+
+The view opens its own read-only segment descriptors and freezes each segment's
+size at creation time, so:
+
+- only records that were completely present when the view was created are ever
+  returned, regardless of when iteration starts;
+- later appends and segment rotation cannot change what the view iterates,
+  while writes to the WAL keep progressing;
+- the returned `ChunkPosition` values remain valid and address the same record
+  content;
+- `Close` releases every descriptor the view holds (it is a no-op for a regular
+  `NewReader`, whose files are owned by the WAL).

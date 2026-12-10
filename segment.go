@@ -132,6 +132,46 @@ func openSegmentFile(dirPath, extName string, id uint32) (*segment, error) {
 	}, nil
 }
 
+// openSegmentFileForRead opens an existing segment file in read-only mode.
+//
+// It is used to build an isolated, point-in-time replay view: the returned
+// segment owns its own file descriptor and its size is frozen to whatever has
+// been durably written at the moment it is opened. Subsequent appends or
+// segment rotation performed by the WAL never affect this segment, and the
+// caller is responsible for closing it (which only releases this private
+// descriptor, never the WAL's own one).
+func openSegmentFileForRead(dirPath, extName string, id uint32) (*segment, error) {
+	fd, err := os.OpenFile(
+		SegmentFileName(dirPath, extName, id),
+		os.O_RDONLY,
+		fileModePerm,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// capture the current size, it stays frozen for the whole lifetime
+	// of this read-only segment.
+	offset, err := fd.Seek(0, io.SeekEnd)
+	if err != nil {
+		_ = fd.Close()
+		return nil, fmt.Errorf("seek to the end of segment file %d%s failed: %v", id, extName, err)
+	}
+
+	return &segment{
+		id:                 id,
+		fd:                 fd,
+		header:             make([]byte, chunkHeaderSize),
+		currentBlockNumber: uint32(offset / blockSize),
+		currentBlockSize:   uint32(offset % blockSize),
+		startupBlock: &startupBlock{
+			block:       make([]byte, blockSize),
+			blockNumber: -1,
+		},
+		isStartupTraversal: false,
+	}, nil
+}
+
 // NewReader creates a new segment reader.
 // You can call Next to get the next chunk data,
 // and io.EOF will be returned when there is no data.

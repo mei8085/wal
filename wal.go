@@ -51,9 +51,22 @@ type WAL struct {
 // and currentReader, which is the index of the current segmentReader in the slice.
 //
 // The currentReader field is used to iterate over the segmentReaders slice.
+//
+// A Reader returned by NewReader/NewReaderWithMax/NewReaderWithStart reads
+// through the WAL's live segment files: it does not own any resource and
+// Close is a no-op for it.
+//
+// A Reader returned by NewReplayView is an isolated, point-in-time view that
+// owns its own read-only segment descriptors. Those descriptors must be
+// released by calling Close once the view is no longer needed.
 type Reader struct {
 	segmentReaders []*segmentReader
 	currentReader  int
+	// ownedSegments are private, read-only segment files opened exclusively
+	// for a point-in-time replay view. They are nil for readers that share
+	// the WAL's live segments.
+	ownedSegments []*segment
+	closed        bool
 }
 
 // Open opens a WAL with the given options.
@@ -270,11 +283,93 @@ func (wal *WAL) NewReader() *Reader {
 	return wal.NewReaderWithMax(0)
 }
 
+// NewReplayView returns a reader that provides a consistent, point-in-time
+// replay view of the WAL. The view contains exactly the records that were
+// completely present in the WAL at the moment the view was created, and is
+// immune to everything that happens afterwards:
+//
+//   - Records appended after the view is created are never visible, regardless
+//     of when iteration starts.
+//   - Segment rotation (OpenNewActiveSegment or rotation triggered by a full
+//     active segment) does not change the set of segments or the data the view
+//     iterates over.
+//
+// The view opens its own read-only file descriptors and freezes the size of
+// each segment at creation time, so it is fully decoupled from the WAL's
+// lifecycle: appends keep progressing, and even closing the WAL does not
+// invalidate an open view. The ChunkPosition values returned while iterating
+// remain valid and address the same record content.
+//
+// Close must be called once the view is no longer needed to release every
+// segment descriptor it holds. After Close, calling Next returns ErrClosed.
+func (wal *WAL) NewReplayView() (*Reader, error) {
+	wal.mu.RLock()
+	defer wal.mu.RUnlock()
+
+	// Capture the set of segment ids that exist at this instant.
+	segIds := make([]SegmentID, 0, len(wal.olderSegments)+1)
+	for id := range wal.olderSegments {
+		segIds = append(segIds, id)
+	}
+	segIds = append(segIds, wal.activeSegment.id)
+	sort.Slice(segIds, func(i, j int) bool { return segIds[i] < segIds[j] })
+
+	// Open private, read-only descriptors. The size of each segment is frozen
+	// inside openSegmentFileForRead, so later writes can never be observed.
+	ownedSegments := make([]*segment, 0, len(segIds))
+	segmentReaders := make([]*segmentReader, 0, len(segIds))
+	for _, id := range segIds {
+		seg, err := openSegmentFileForRead(wal.options.DirPath, wal.options.SegmentFileExt, id)
+		if err != nil {
+			// release everything that was opened before the failure.
+			for _, opened := range ownedSegments {
+				_ = opened.Close()
+			}
+			return nil, err
+		}
+		ownedSegments = append(ownedSegments, seg)
+		segmentReaders = append(segmentReaders, seg.NewReader())
+	}
+
+	return &Reader{
+		segmentReaders: segmentReaders,
+		currentReader:  0,
+		ownedSegments:  ownedSegments,
+	}, nil
+}
+
+// Close releases the resources held by the reader.
+//
+// For a point-in-time replay view (created via NewReplayView) it closes all
+// the private read-only segment descriptors; after Close, Next returns
+// ErrClosed. It is safe to call multiple times.
+//
+// For a regular reader that shares the WAL's live segment files it is a
+// no-op, because those files are owned and managed by the WAL itself.
+func (r *Reader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+
+	var firstErr error
+	for _, seg := range r.ownedSegments {
+		if err := seg.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	r.ownedSegments = nil
+	return firstErr
+}
+
 // Next returns the next chunk data and its position in the WAL.
 // If there is no data, io.EOF will be returned.
 //
 // The position can be used to read the data from the segment file.
 func (r *Reader) Next() ([]byte, *ChunkPosition, error) {
+	if r.closed {
+		return nil, nil, ErrClosed
+	}
 	if r.currentReader >= len(r.segmentReaders) {
 		return nil, nil, io.EOF
 	}
