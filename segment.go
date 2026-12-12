@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/valyala/bytebufferpool"
@@ -171,6 +172,53 @@ func (seg *segment) Close() error {
 
 	seg.closed = true
 	return seg.fd.Close()
+}
+
+// RenameFileExt renames the segment file on disk to the given extension and
+// reopens the underlying file descriptor with the new file name.
+//
+// If the segment is already closed, only the on-disk file is renamed and no
+// file descriptor is reopened, so the segment stays closed.
+// If the segment is still open, the old descriptor is closed first and a new
+// one pointing at the renamed file is opened, keeping all the in-memory
+// block/offset state intact. Closing the descriptor before renaming is
+// required on Windows, where a file with an open descriptor cannot be renamed,
+// and reopening against the new file makes sure that later writes, reads and
+// removals always target the file with the new extension.
+func (seg *segment) RenameFileExt(ext string) error {
+	oldName := seg.fd.Name()
+	newName := SegmentFileName(filepath.Dir(oldName), ext, seg.id)
+
+	wasClosed := seg.closed
+	if !wasClosed {
+		if err := seg.fd.Close(); err != nil {
+			return err
+		}
+	}
+
+	if err := os.Rename(oldName, newName); err != nil {
+		if !wasClosed {
+			// the on-disk file still has the old name, reopen it.
+			if fd, openErr := os.OpenFile(oldName, os.O_CREATE|os.O_RDWR|os.O_APPEND, fileModePerm); openErr == nil {
+				seg.fd = fd
+			}
+		}
+		return err
+	}
+
+	if wasClosed {
+		// the segment stays closed; the stale descriptor is never used again
+		// while seg.closed is true, but it still carries the old file name
+		// for Remove().
+		return nil
+	}
+
+	fd, err := os.OpenFile(newName, os.O_CREATE|os.O_RDWR|os.O_APPEND, fileModePerm)
+	if err != nil {
+		return err
+	}
+	seg.fd = fd
+	return nil
 }
 
 // Size returns the size of the segment file.

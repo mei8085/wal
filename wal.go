@@ -37,7 +37,6 @@ type WAL struct {
 	options           Options
 	mu                sync.RWMutex
 	bytesWrite        uint32
-	renameIds         []SegmentID
 	pendingWrites     [][]byte
 	pendingSize       int64
 	pendingWritesLock sync.Mutex
@@ -456,15 +455,15 @@ func (wal *WAL) Close() error {
 	}
 
 	// close all segment files.
+	// The segment map is intentionally kept so that operations on a closed
+	// WAL (e.g. RenameFileExt during a merge) can still enumerate every
+	// segment, including the sealed ones.
 	for _, segment := range wal.olderSegments {
 		if err := segment.Close(); err != nil {
 			return err
 		}
-		wal.renameIds = append(wal.renameIds, segment.id)
 	}
-	wal.olderSegments = nil
 
-	wal.renameIds = append(wal.renameIds, wal.activeSegment.id)
 	// close the active segment file.
 	return wal.activeSegment.Close()
 }
@@ -495,7 +494,14 @@ func (wal *WAL) Sync() error {
 }
 
 // RenameFileExt renames all segment files' extension name.
-// It is now used by the Merge operation of loutsdb, not a common usage for most users.
+// It works both on an open WAL and on a WAL that has been closed: every
+// sealed segment and the active segment are renamed on disk, so after the
+// call no segment file with the previous extension is left behind and a
+// subsequent reopen with the new extension sees the complete record history.
+//
+// For an open WAL the underlying file descriptors are reopened against the
+// renamed files, so writes can keep appending to the active segment under the
+// new extension.
 func (wal *WAL) RenameFileExt(ext string) error {
 	if !strings.HasPrefix(ext, ".") {
 		return fmt.Errorf("segment file extension must start with '.'")
@@ -503,16 +509,18 @@ func (wal *WAL) RenameFileExt(ext string) error {
 	wal.mu.Lock()
 	defer wal.mu.Unlock()
 
-	renameFile := func(id SegmentID) error {
-		oldName := SegmentFileName(wal.options.DirPath, wal.options.SegmentFileExt, id)
-		newName := SegmentFileName(wal.options.DirPath, ext, id)
-		return os.Rename(oldName, newName)
+	if ext == wal.options.SegmentFileExt {
+		return nil
 	}
 
-	for _, id := range wal.renameIds {
-		if err := renameFile(id); err != nil {
+	// rename every sealed segment first, then the active segment.
+	for _, segment := range wal.olderSegments {
+		if err := segment.RenameFileExt(ext); err != nil {
 			return err
 		}
+	}
+	if err := wal.activeSegment.RenameFileExt(ext); err != nil {
+		return err
 	}
 
 	wal.options.SegmentFileExt = ext
