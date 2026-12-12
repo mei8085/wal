@@ -279,6 +279,12 @@ func (l *Log) load() error {
 		}
 		l.segments[len(l.segments)-1].path = finalPath
 	}
+	// Verify that the surviving segments form one contiguous index chain.
+	// This must run after any START/END marker recovery, which renames and
+	// trims the segment list.
+	if err := l.verifySegmentChain(); err != nil {
+		return err
+	}
 	l.firstIndex = l.segments[0].index
 	// Open the last segment for appending
 	lseg := l.segments[len(l.segments)-1]
@@ -555,30 +561,73 @@ func (l *Log) findSegment(index uint64) int {
 	return i - 1
 }
 
-func (l *Log) loadSegmentEntries(s *segment) error {
-	data, err := ioutil.ReadFile(s.path)
-	if err != nil {
-		return err
-	}
-	ebuf := data
+// parseSegmentEntries walks the encoded entries contained in a segment file
+// and returns the byte range of every entry. The returned positions are
+// relative to data.
+func parseSegmentEntries(data []byte, format LogFormat) ([]bpos, error) {
 	var epos []bpos
-	var pos int
-	for exidx := s.index; len(data) > 0; exidx++ {
+	pos := 0
+	for len(data) > 0 {
 		var n int
-		if l.opts.LogFormat == JSON {
+		var err error
+		if format == JSON {
 			n, err = loadNextJSONEntry(data)
 		} else {
 			n, err = loadNextBinaryEntry(data)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		data = data[n:]
 		epos = append(epos, bpos{pos, pos + n})
+		data = data[n:]
 		pos += n
 	}
-	s.ebuf = ebuf
+	return epos, nil
+}
+
+func (l *Log) loadSegmentEntries(s *segment) error {
+	data, err := ioutil.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	epos, err := parseSegmentEntries(data, l.opts.LogFormat)
+	if err != nil {
+		return err
+	}
+	s.ebuf = data
 	s.epos = epos
+	return nil
+}
+
+// verifySegmentChain checks that the segment files form a single contiguous
+// chain of indexes. Every segment file is named after the index of its first
+// entry and the entries inside a segment are sequential, so segment i's
+// starting index must equal segment i-1's starting index plus the number of
+// entries held by segment i-1.
+//
+// A missing middle segment (for example a segment file deleted while the
+// later segments remain) breaks the chain. Reporting this at Open time as
+// ErrCorrupt prevents the Log from advertising an index range that includes
+// the missing segment, which would otherwise cause an out-of-range slice
+// access (and panic) when Read reaches the gap.
+func (l *Log) verifySegmentChain() error {
+	var prevIndex uint64
+	var prevCount int
+	for i, s := range l.segments {
+		data, err := ioutil.ReadFile(s.path)
+		if err != nil {
+			return err
+		}
+		epos, err := parseSegmentEntries(data, l.opts.LogFormat)
+		if err != nil {
+			return err
+		}
+		if i > 0 && s.index != prevIndex+uint64(prevCount) {
+			return ErrCorrupt
+		}
+		prevIndex = s.index
+		prevCount = len(epos)
+	}
 	return nil
 }
 
@@ -658,7 +707,22 @@ func (l *Log) Read(index uint64) (data []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	epos := s.epos[index-s.index]
+	off := index - s.index
+	if off >= uint64(len(s.epos)) {
+		// The position table may have been released by segment cache
+		// eviction, or the segment file does not actually cover the index.
+		// Reload once before giving up so that a merely evicted segment is
+		// still readable; never index epos with an out-of-range offset.
+		if len(s.epos) == 0 {
+			if err := l.loadSegmentEntries(s); err != nil {
+				return nil, err
+			}
+		}
+		if off >= uint64(len(s.epos)) {
+			return nil, ErrCorrupt
+		}
+	}
+	epos := s.epos[off]
 	edata := s.ebuf[epos.pos:epos.end]
 	if l.opts.LogFormat == JSON {
 		return readJSON(edata)
